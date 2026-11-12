@@ -1,0 +1,94 @@
+// =====================================================================
+//  ES|QL queries for the ds-size-ledger index
+//  Run them in Kibana -> Discover (switch to ES|QL), or use them as
+//  Lens / dashboard panels.  1073741824 = bytes in 1 GiB.
+// =====================================================================
+
+
+// ---------------------------------------------------------------------
+// A. The daily ledger: one row per data stream per day
+// ---------------------------------------------------------------------
+FROM ds-size-ledger
+| WHERE record_type == "group"
+| EVAL total_gb    = ROUND(total_pri_store_bytes / 1073741824.0, 2),
+       growth_gb   = ROUND(delta_pri_store_bytes / 1073741824.0, 2),
+       today_gb    = ROUND(today_pri_store_bytes / 1073741824.0, 2),
+       latest_gb   = ROUND(latest_index_pri_store_bytes / 1073741824.0, 2)
+| KEEP snapshot_date, data_stream, latest_index, latest_gb, today_index_count, today_gb,
+       backing_index_count, total_gb, growth_gb
+| SORT snapshot_date DESC, total_gb DESC
+
+
+// ---------------------------------------------------------------------
+// B. Size of the latest index (or of all indices created today) for one
+//    data stream, day by day
+// ---------------------------------------------------------------------
+FROM ds-size-ledger
+| WHERE record_type == "group" AND data_stream == "abcd"
+| EVAL latest_gb = ROUND(latest_index_pri_store_bytes / 1073741824.0, 2),
+       today_gb  = ROUND(today_pri_store_bytes / 1073741824.0, 2)
+| KEEP snapshot_date, latest_index, latest_gb, today_index_count, today_gb
+| SORT snapshot_date DESC
+
+
+// ---------------------------------------------------------------------
+// C. Data written per calendar day, from each index's final size.
+//    At 8 PM today's index is still being written. The size recorded on
+//    later days is the complete one, so take the largest size ever
+//    recorded for each index and add it up by the index's creation date.
+// ---------------------------------------------------------------------
+FROM ds-size-ledger
+| WHERE record_type == "index"
+| STATS final_pri_bytes = MAX(pri_store_bytes), final_docs = MAX(docs_count)
+        BY data_stream, index, index_created_date
+| STATS indices = COUNT(*),
+        day_gb    = ROUND(SUM(final_pri_bytes) / 1073741824.0, 2),
+        day_docs  = SUM(final_docs)
+        BY data_stream, index_created_date
+| SORT index_created_date DESC, day_gb DESC
+
+
+// ---------------------------------------------------------------------
+// D. Monthly growth per data stream (sum of day-over-day deltas)
+// ---------------------------------------------------------------------
+FROM ds-size-ledger
+| WHERE record_type == "group"
+| EVAL month = DATE_TRUNC(1 month, snapshot_date)
+| STATS growth_gb       = ROUND(SUM(delta_pri_store_bytes) / 1073741824.0, 2),
+        avg_daily_gb    = ROUND(AVG(delta_pri_store_bytes) / 1073741824.0, 2),
+        peak_total_gb   = ROUND(MAX(total_pri_store_bytes) / 1073741824.0, 2),
+        days_recorded   = COUNT(*)
+        BY month, data_stream
+| SORT month DESC, growth_gb DESC
+
+
+// ---------------------------------------------------------------------
+// E. Biggest growers in the last 7 days
+// ---------------------------------------------------------------------
+FROM ds-size-ledger
+| WHERE record_type == "group" AND snapshot_date >= NOW() - 7 days
+| STATS growth_gb_7d = ROUND(SUM(delta_pri_store_bytes) / 1073741824.0, 2) BY data_stream
+| SORT growth_gb_7d DESC
+| LIMIT 20
+
+
+// ---------------------------------------------------------------------
+// F. Data streams that shrank (ILM delete / shrink / forcemerge working)
+// ---------------------------------------------------------------------
+FROM ds-size-ledger
+| WHERE record_type == "group" AND delta_pri_store_bytes < 0
+| EVAL shrink_gb = ROUND(delta_pri_store_bytes / 1073741824.0, 2)
+| KEEP snapshot_date, data_stream, shrink_gb, backing_index_count
+| SORT snapshot_date DESC, shrink_gb ASC
+
+
+// ---------------------------------------------------------------------
+// G. Whole cluster per day (primary size and size including replicas)
+// ---------------------------------------------------------------------
+FROM ds-size-ledger
+| WHERE record_type == "group"
+| STATS primary_gb = ROUND(SUM(total_pri_store_bytes) / 1073741824.0, 2),
+        with_replicas_gb = ROUND(SUM(total_store_bytes) / 1073741824.0, 2),
+        groups = COUNT(*)
+        BY snapshot_date
+| SORT snapshot_date DESC

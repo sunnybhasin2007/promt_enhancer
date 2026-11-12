@@ -1,0 +1,377 @@
+# =====================================================================
+#  Daily data-stream / index size ledger  (Elasticsearch 8.19, Kibana)
+#  Paste this whole file into Kibana -> Dev Tools -> Console and run
+#  each request top to bottom.
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# 0. Pre-checks
+#    Watcher needs a paid subscription or trial (not Basic).
+# ---------------------------------------------------------------------
+GET _license
+GET _watcher/stats
+
+# What you can see right now (no history yet):
+GET _data_stream/_stats?human
+GET _cat/indices/.ds-*?v&expand_wildcards=all&s=creation.date:desc&h=index,creation.date.string,pri.store.size,store.size,docs.count
+
+
+# ---------------------------------------------------------------------
+# 1. API key the watch uses to call the _data_stream and _cat APIs.
+#    Copy the "encoded" value from the response into step 3
+#    (replace <ENCODED_API_KEY>).
+# ---------------------------------------------------------------------
+POST _security/api_key
+{
+  "name": "ds-size-ledger-watcher",
+  "role_descriptors": {
+    "ds_size_ledger_reader": {
+      "cluster": [ "monitor" ],
+      "indices": [
+        {
+          "names": [ "*" ],
+          "privileges": [ "monitor", "view_index_metadata" ],
+          "allow_restricted_indices": false
+        }
+      ]
+    }
+  }
+}
+
+
+# ---------------------------------------------------------------------
+# 2. The ledger index. You get two kinds of document:
+#    record_type = "index" : one per backing index per day
+#    record_type = "group" : one per data stream per day (the totals)
+# ---------------------------------------------------------------------
+PUT ds-size-ledger
+{
+  "settings": { "number_of_shards": 1, "number_of_replicas": 1 },
+  "mappings": {
+    "properties": {
+      "@timestamp":                    { "type": "date" },
+      "snapshot_date":                 { "type": "date", "format": "yyyy-MM-dd||strict_date_optional_time" },
+      "record_type":                   { "type": "keyword" },
+      "data_stream":                   { "type": "keyword" },
+      "group_type":                    { "type": "keyword" },
+
+      "index":                         { "type": "keyword" },
+      "index_created_date":            { "type": "date", "format": "yyyy-MM-dd||strict_date_optional_time" },
+      "index_creation_ts":             { "type": "date", "format": "epoch_millis" },
+      "created_today":                 { "type": "boolean" },
+      "is_write_index":                { "type": "boolean" },
+      "pri_store_bytes":               { "type": "long" },
+      "store_bytes":                   { "type": "long" },
+      "docs_count":                    { "type": "long" },
+      "health":                        { "type": "keyword" },
+      "status":                        { "type": "keyword" },
+
+      "backing_index_count":           { "type": "integer" },
+      "total_pri_store_bytes":         { "type": "long" },
+      "total_store_bytes":             { "type": "long" },
+      "total_docs":                    { "type": "long" },
+      "today_index_count":             { "type": "integer" },
+      "today_pri_store_bytes":         { "type": "long" },
+      "today_store_bytes":             { "type": "long" },
+      "today_docs":                    { "type": "long" },
+      "latest_index":                  { "type": "keyword" },
+      "latest_index_created_date":     { "type": "date", "format": "yyyy-MM-dd||strict_date_optional_time" },
+      "latest_index_pri_store_bytes":  { "type": "long" },
+      "latest_index_store_bytes":      { "type": "long" },
+      "latest_index_docs":             { "type": "long" },
+
+      "prev_snapshot_date":            { "type": "date", "format": "yyyy-MM-dd||strict_date_optional_time" },
+      "days_since_prev":               { "type": "integer" },
+      "delta_pri_store_bytes":         { "type": "long" },
+      "delta_store_bytes":             { "type": "long" },
+      "delta_docs":                    { "type": "long" }
+    }
+  }
+}
+
+
+# ---------------------------------------------------------------------
+# 3. The watch.
+#
+#    Watcher cron runs in UTC. Convert your local 8 PM to UTC:
+#       8 PM IST (UTC+5:30) -> "0 30 14 * * ?"
+#       8 PM UTC            -> "0 0 20 * * ?"
+#       8 PM CET  (UTC+1)   -> "0 0 19 * * ?"
+#    Set params.tz to the same zone so "today" and "created_today"
+#    use your local calendar day.
+#
+#    host / port / scheme: an address of your cluster that the Elasticsearch
+#    nodes can reach. Self-managed: localhost:9200 usually works.
+#    Elastic Cloud: use the deployment's Elasticsearch endpoint on port 443.
+#    If you use a self-signed certificate, also set
+#    xpack.http.ssl.certificate_authorities in elasticsearch.yml.
+# ---------------------------------------------------------------------
+PUT _watcher/watch/ds-size-ledger
+{
+  "metadata": {
+    "description": "Daily ledger of data stream and backing index sizes"
+  },
+  "trigger": {
+    "schedule": { "cron": "0 30 14 * * ?" }
+  },
+  "input": {
+    "chain": {
+      "inputs": [
+        {
+          "ds": {
+            "http": {
+              "request": {
+                "scheme": "https",
+                "host": "localhost",
+                "port": 9200,
+                "method": "get",
+                "path": "/_data_stream/*",
+                "headers": { "Authorization": "ApiKey <ENCODED_API_KEY>" },
+                "read_timeout": "60s"
+              }
+            }
+          }
+        },
+        {
+          "idx": {
+            "http": {
+              "request": {
+                "scheme": "https",
+                "host": "localhost",
+                "port": 9200,
+                "method": "get",
+                "path": "/_cat/indices",
+                "params": {
+                  "format": "json",
+                  "bytes": "b",
+                  "expand_wildcards": "all",
+                  "h": "index,creation.date,pri.store.size,store.size,docs.count,health,status"
+                },
+                "headers": { "Authorization": "ApiKey <ENCODED_API_KEY>" },
+                "read_timeout": "60s"
+              }
+            }
+          }
+        },
+        {
+          "prev": {
+            "search": {
+              "request": {
+                "indices": [ "ds-size-ledger*" ],
+                "body": {
+                  "size": 0,
+                  "query": {
+                    "bool": {
+                      "filter": [
+                        { "term":  { "record_type": "group" } },
+                        { "range": { "@timestamp": { "gte": "now-40d" } } }
+                      ]
+                    }
+                  },
+                  "aggs": {
+                    "by_group": {
+                      "terms": { "field": "data_stream", "size": 10000 },
+                      "aggs": {
+                        "last": {
+                          "top_hits": {
+                            "size": 2,
+                            "sort": [ { "@timestamp": { "order": "desc" } } ],
+                            "_source": [ "snapshot_date", "total_pri_store_bytes", "total_store_bytes", "total_docs" ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "condition": { "always": {} },
+  "transform": {
+    "script": {
+      "lang": "painless",
+      "params": {
+        "tz": "Asia/Kolkata",
+        "include_hidden": false,
+        "include_failure_store": false,
+        "include_plain_daily_indices": true
+      },
+      "source": """
+        long toLong(def v) {
+          if (v == null) { return 0L; }
+          String s = v.toString();
+          if (s.isEmpty()) { return 0L; }
+          return Long.parseLong(s);
+        }
+
+        void summarize(String group, String groupType, List names, String writeIndex,
+                       Map stats, ZoneId tz, String today, String ts, Map prevDoc, List out) {
+          long pri = 0L; long store = 0L; long docsCount = 0L; int counted = 0;
+          long tPri = 0L; long tStore = 0L; long tDocs = 0L; int tCount = 0;
+          String latest = null; String latestCreated = null; long latestMs = -1L;
+          long lPri = 0L; long lStore = 0L; long lDocs = 0L;
+
+          for (int i = 0; i < names.size(); i++) {
+            String name = names.get(i);
+            Map s = stats.get(name);
+            if (s == null) { continue; }
+            long ip = toLong(s.get('pri.store.size'));
+            long is = toLong(s.get('store.size'));
+            long id = toLong(s.get('docs.count'));
+            long cms = toLong(s.get('creation.date'));
+            String created = Instant.ofEpochMilli(cms).atZone(tz).toLocalDate().toString();
+            boolean createdToday = today.equals(created);
+
+            pri += ip; store += is; docsCount += id; counted++;
+            if (createdToday) { tPri += ip; tStore += is; tDocs += id; tCount++; }
+            if (cms > latestMs) {
+              latestMs = cms; latest = name; latestCreated = created;
+              lPri = ip; lStore = is; lDocs = id;
+            }
+
+            out.add([
+              '_id': today + '|index|' + name,
+              'record_type': 'index',
+              '@timestamp': ts,
+              'snapshot_date': today,
+              'data_stream': group,
+              'group_type': groupType,
+              'index': name,
+              'index_created_date': created,
+              'index_creation_ts': cms,
+              'created_today': createdToday,
+              'is_write_index': name.equals(writeIndex),
+              'pri_store_bytes': ip,
+              'store_bytes': is,
+              'docs_count': id,
+              'health': s.get('health'),
+              'status': s.get('status')
+            ]);
+          }
+
+          Map sum = [
+            '_id': today + '|group|' + groupType + '|' + group,
+            'record_type': 'group',
+            '@timestamp': ts,
+            'snapshot_date': today,
+            'data_stream': group,
+            'group_type': groupType,
+            'backing_index_count': counted,
+            'total_pri_store_bytes': pri,
+            'total_store_bytes': store,
+            'total_docs': docsCount,
+            'today_index_count': tCount,
+            'today_pri_store_bytes': tPri,
+            'today_store_bytes': tStore,
+            'today_docs': tDocs,
+            'latest_index': latest,
+            'latest_index_created_date': latestCreated,
+            'latest_index_pri_store_bytes': lPri,
+            'latest_index_store_bytes': lStore,
+            'latest_index_docs': lDocs
+          ];
+          if (prevDoc != null) {
+            String prevDate = prevDoc.get('snapshot_date');
+            sum.put('prev_snapshot_date', prevDate);
+            sum.put('days_since_prev', (int) ChronoUnit.DAYS.between(LocalDate.parse(prevDate), LocalDate.parse(today)));
+            sum.put('delta_pri_store_bytes', pri - toLong(prevDoc.get('total_pri_store_bytes')));
+            sum.put('delta_store_bytes', store - toLong(prevDoc.get('total_store_bytes')));
+            sum.put('delta_docs', docsCount - toLong(prevDoc.get('total_docs')));
+          }
+          out.add(sum);
+        }
+
+        // ---------------- main ----------------
+        ZoneId tz = ZoneId.of(params.tz);
+        String today = ctx.execution_time.withZoneSameInstant(tz).toLocalDate().toString();
+        String ts = ctx.execution_time.toInstant().toString();
+
+        // index name -> cat row
+        Map stats = new HashMap();
+        for (def r : ctx.payload.idx._value) { stats.put(r.index, r); }
+
+        // group name -> previous day's summary (skip a doc already written today)
+        Map prev = new HashMap();
+        def aggs = ctx.payload.prev.aggregations;
+        if (aggs != null && aggs.by_group != null) {
+          for (def b : aggs.by_group.buckets) {
+            for (def h : b.last.hits.hits) {
+              if (!today.equals(h._source.snapshot_date)) { prev.put(b.key, h._source); break; }
+            }
+          }
+        }
+
+        List docs = new ArrayList();
+        Set seen = new HashSet();
+
+        // 1) Real data streams: membership comes from the _data_stream API,
+        //    so the backing index naming convention does not matter.
+        for (def ds : ctx.payload.ds.data_streams) {
+          String dsName = ds.name;
+          if (dsName.startsWith('.') && !params.include_hidden) { continue; }
+          List names = new ArrayList();
+          for (def bi : ds.indices) { names.add(bi.index_name); seen.add(bi.index_name); }
+          String writeIdx = names.isEmpty() ? null : names.get(names.size() - 1);
+          if (params.include_failure_store && ds.failure_store instanceof Map && ds.failure_store.indices != null) {
+            for (def fi : ds.failure_store.indices) { names.add(fi.index_name); seen.add(fi.index_name); }
+          }
+          summarize(dsName, 'data_stream', names, writeIdx, stats, tz, today, ts, prev.get(dsName), docs);
+        }
+
+        // 2) Plain daily indices that are not in a data stream, e.g.
+        //    abcd_20261122, abcd-2026.11.22, abcd_2026-11-22-000001 -> group "abcd"
+        if (params.include_plain_daily_indices) {
+          Map groups = new HashMap();
+          for (def e : stats.entrySet()) {
+            String n = e.getKey();
+            if (seen.contains(n) || n.startsWith('.')) { continue; }
+            def m = /^(.+?)[_.-](\d{8}|\d{4}[.-]\d{2}[.-]\d{2})(?:[_.-]\d+)?$/.matcher(n);
+            if (m.matches()) {
+              groups.computeIfAbsent(m.group(1), k -> new ArrayList()).add(n);
+            }
+          }
+          for (def g : groups.entrySet()) {
+            summarize(g.getKey(), 'daily_index_pattern', g.getValue(), null, stats, tz, today, ts, prev.get(g.getKey()), docs);
+          }
+        }
+
+        return ['_doc': docs];
+      """
+    }
+  },
+  "actions": {
+    "write_ledger": {
+      "index": { "index": "ds-size-ledger" }
+    }
+  }
+}
+
+
+# ---------------------------------------------------------------------
+# 4. Run it once now to test. Re-running on the same day overwrites
+#    that day's rows because the _id is "<date>|...".
+# ---------------------------------------------------------------------
+POST _watcher/watch/ds-size-ledger/_execute
+{
+  "ignore_condition": true,
+  "record_execution": true
+}
+
+GET ds-size-ledger/_search
+{
+  "size": 20,
+  "query": { "term": { "record_type": "group" } },
+  "sort": [ { "total_pri_store_bytes": "desc" } ]
+}
+
+# If something fails, look at the last run:
+GET .watcher-history-*/_search
+{
+  "size": 1,
+  "query": { "term": { "watch_id": "ds-size-ledger" } },
+  "sort": [ { "trigger_event.triggered_time": "desc" } ]
+}
