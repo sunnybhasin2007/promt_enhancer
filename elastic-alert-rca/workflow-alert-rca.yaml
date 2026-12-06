@@ -1,0 +1,161 @@
+# =====================================================================
+# Kibana Workflow: Automated RCA + Health Check for new alerts
+# Target: Kibana 9.4.2 (on-prem) - Workflows + Agent Builder
+#
+# Flow (per new alert document in the alert index):
+#   1. Pick up alert docs not yet processed
+#   2. Mark the alert as "in_progress" (prevents double processing)
+#   3. Call Agent Builder tool "agent finder" with the application code
+#      -> returns the indices where that app's logs / traces / metrics live
+#   4. Call the Agent Builder agent (LLM connector: "stock API") with
+#      alert summary + app code + indices + your context/format
+#      -> the agent runs the RCA + health check investigation itself
+#   5. Store the result as a case document in a separate index
+#   6. Mark the alert as "processed" (or "failed")
+#
+# Every value marked  >>> FILL <<<  must be replaced by you.
+# =====================================================================
+
+version: "1"
+name: alert-rca-automation
+description: Automatically runs root cause + health check investigation for every new alert and stores it as a case.
+enabled: true
+tags: ["rca", "alerts", "agent-builder"]
+
+triggers:
+  # Workflows has no "document indexed" trigger, so this polls the alert index.
+  # Each run handles all alerts not yet processed. Lower = faster pickup.
+  - type: scheduled
+    with:
+      every: "2m"
+  # Lets you run it by hand from the Workflows UI for testing.
+  - type: manual
+
+consts:
+  alert_index: "alert index"                  # your alert index name (change when needed)
+  case_index: ">>> FILL: output/case index name <<<"
+  index_finder_tool_id: "agent finder"        # Agent Builder tool ID (as shown in Agent Builder > Tools)
+  rca_agent_id: ">>> FILL: Agent Builder agent ID you use in the chat today <<<"
+  llm_connector_id: ">>> FILL: connector ID of 'stock API' (Stack Management > Connectors) <<<"
+  batch_size: 10
+
+steps:
+  # ---------------------------------------------------------------
+  # 1. Find new, unprocessed alerts
+  # ---------------------------------------------------------------
+  - name: get_new_alerts
+    type: elasticsearch.search
+    with:
+      index: "{{ consts.alert_index }}"
+      size: "{{ consts.batch_size }}"
+      sort:
+        - ">>> FILL: alert timestamp field <<<": { order: "asc" }
+      query:
+        bool:
+          must_not:
+            - exists:
+                field: "rca_automation.status"
+
+  # ---------------------------------------------------------------
+  # 2..6. Process each alert
+  # ---------------------------------------------------------------
+  - name: process_each_alert
+    type: foreach
+    foreach: "{{ steps.get_new_alerts.output.hits.hits }}"
+    steps:
+
+      # 2. Claim the alert so the next scheduled run does not pick it up again
+      - name: mark_in_progress
+        type: elasticsearch.update
+        with:
+          index: "{{ foreach.item._index }}"
+          id: "{{ foreach.item._id }}"
+          doc:
+            rca_automation:
+              status: "in_progress"
+              started_at: "{{ execution.startedAt }}"
+
+      # 3. Call the "agent finder" tool to get the app's indices
+      - name: find_app_indices
+        type: kibana.request
+        with:
+          method: POST
+          path: /api/agent_builder/tools/_execute
+          headers:
+            kbn-xsrf: "true"
+          body:
+            tool_id: "{{ consts.index_finder_tool_id }}"
+            tool_params:
+              # >>> FILL: the input parameter name of the "agent finder" tool <<<
+              application_code: "{{ foreach.item._source.FILL_application_code_field }}"
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "10s"
+
+      # 4. Run the RCA + health check through your existing agent
+      - name: run_rca_agent
+        type: kibana.request
+        with:
+          method: POST
+          path: /api/agent_builder/converse
+          headers:
+            kbn-xsrf: "true"
+          body:
+            agent_id: "{{ consts.rca_agent_id }}"
+            connector_id: "{{ consts.llm_connector_id }}"
+            input: |
+              An alert has been generated. Perform a root cause investigation and a health check investigation.
+
+              ## Alert
+              Alert ID: {{ foreach.item._id }}
+              Alert summary: {{ foreach.item._source.FILL_alert_summary_field }}
+              Application code: {{ foreach.item._source.FILL_application_code_field }}
+              Alert time: {{ foreach.item._source.FILL_timestamp_field }}
+
+              ## Where this application's logs / traces / metrics are stored
+              (result of the "agent finder" tool)
+              {{ steps.find_app_indices.output | json }}
+
+              ## Context
+              >>> FILL: paste your investigation context here <<<
+
+              ## Required output format
+              >>> FILL: paste your RCA + health check output format here <<<
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "30s"
+
+      # 5. Store the result as a case in the separate index
+      - name: store_case
+        type: elasticsearch.index
+        with:
+          index: "{{ consts.case_index }}"
+          # >>> FILL: how the case number is built. Default below = CASE-<alert doc id> (unique per alert) <<<
+          id: "CASE-{{ foreach.item._id }}"
+          document:
+            case_number: "CASE-{{ foreach.item._id }}"
+            created_at: "{{ execution.startedAt }}"
+            workflow_execution_id: "{{ execution.id }}"
+            alert:
+              id: "{{ foreach.item._id }}"
+              index: "{{ foreach.item._index }}"
+              summary: "{{ foreach.item._source.FILL_alert_summary_field }}"
+              application_code: "{{ foreach.item._source.FILL_application_code_field }}"
+              timestamp: "{{ foreach.item._source.FILL_timestamp_field }}"
+            app_indices: "{{ steps.find_app_indices.output | json }}"
+            rca_report: "{{ steps.run_rca_agent.output.response.message }}"
+            agent_conversation_id: "{{ steps.run_rca_agent.output.conversation_id }}"
+            # >>> FILL: any additional output fields you want stored <<<
+
+      # 6. Mark the alert as done
+      - name: mark_processed
+        type: elasticsearch.update
+        with:
+          index: "{{ foreach.item._index }}"
+          id: "{{ foreach.item._id }}"
+          doc:
+            rca_automation:
+              status: "processed"
+              case_number: "CASE-{{ foreach.item._id }}"

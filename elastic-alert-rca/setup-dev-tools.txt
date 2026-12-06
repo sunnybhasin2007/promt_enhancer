@@ -1,0 +1,54 @@
+# Run these in Kibana > Dev Tools (Console) BEFORE enabling the workflow.
+
+# 1) Case index for the RCA results
+#    Replace <CASE_INDEX> with the same name you put in consts.case_index
+PUT <CASE_INDEX>
+{
+  "mappings": {
+    "properties": {
+      "case_number":            { "type": "keyword" },
+      "created_at":             { "type": "date" },
+      "workflow_execution_id":  { "type": "keyword" },
+      "alert": {
+        "properties": {
+          "id":               { "type": "keyword" },
+          "index":            { "type": "keyword" },
+          "summary":          { "type": "text" },
+          "application_code": { "type": "keyword" },
+          "timestamp":        { "type": "date" }
+        }
+      },
+      "app_indices":            { "type": "text" },
+      "rca_report":             { "type": "text" },
+      "agent_conversation_id":  { "type": "keyword" }
+      // >>> FILL: add mappings for your own output fields here <<<
+    }
+  }
+}
+
+# 2) Allow the workflow to mark alerts as processed in the alert index
+#    (adds a small object; does not touch your existing fields)
+PUT alert index/_mapping
+{
+  "properties": {
+    "rca_automation": {
+      "properties": {
+        "status":      { "type": "keyword" },
+        "started_at":  { "type": "date" },
+        "case_number": { "type": "keyword" }
+      }
+    }
+  }
+}
+
+# 3) (Optional) Re-run an alert: remove its marker and the next run picks it up again
+POST alert index/_update/<ALERT_DOC_ID>
+{
+  "script": "ctx._source.remove('rca_automation')"
+}
+
+# 4) Check results
+GET <CASE_INDEX>/_search
+{
+  "sort": [{ "created_at": "desc" }]
+}
