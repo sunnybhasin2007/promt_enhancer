@@ -1,7 +1,10 @@
+# =====================================================================
 # Run these in Kibana > Dev Tools (Console) BEFORE enabling the workflow.
+# Replace <CASE_INDEX> with the same value you put in consts.case_index.
+# To store extra output fields, add their mappings to request 1 before running it.
+# =====================================================================
 
 # 1) Case index for the RCA results
-#    Replace <CASE_INDEX> with the same name you put in consts.case_index
 PUT <CASE_INDEX>
 {
   "mappings": {
@@ -21,34 +24,64 @@ PUT <CASE_INDEX>
       "app_indices":            { "type": "text" },
       "rca_report":             { "type": "text" },
       "agent_conversation_id":  { "type": "keyword" }
-      // >>> FILL: add mappings for your own output fields here <<<
     }
   }
 }
 
-# 2) Allow the workflow to mark alerts as processed in the alert index
-#    (adds a small object; does not touch your existing fields)
+# 2) Add the tracking field the workflow writes to each alert in alert-index
+#    (adds one small object; your existing fields are not touched)
 PUT alert-index/_mapping
 {
   "properties": {
     "rca_automation": {
       "properties": {
-        "status":      { "type": "keyword" },
-        "started_at":  { "type": "date" },
-        "case_number": { "type": "keyword" }
+        "status":                { "type": "keyword" },
+        "started_at":            { "type": "date" },
+        "failed_at":             { "type": "date" },
+        "case_number":           { "type": "keyword" },
+        "workflow_execution_id": { "type": "keyword" }
       }
     }
   }
 }
 
-# 3) (Optional) Re-run an alert: remove its marker and the next run picks it up again
+# 3) Check the field names you will put in consts (summary / app code / timestamp)
+GET alert-index/_mapping
+
+# 4) Dry check: what the workflow will pick up on its next run
+#    (replace the three field names with yours)
+GET alert-index/_search
+{
+  "size": 10,
+  "sort": ["@timestamp"],
+  "fields": [{ "field": "<ALERT_SUMMARY_FIELD>" }, { "field": "<APPLICATION_CODE_FIELD>" }, { "field": "@timestamp" }],
+  "_source": false,
+  "query": { "bool": { "must_not": [ { "exists": { "field": "rca_automation.status" } } ] } }
+}
+
+# 5) Monitoring: count alerts by processing status
+GET alert-index/_search
+{
+  "size": 0,
+  "aggs": { "status": { "terms": { "field": "rca_automation.status", "missing": "not_processed_yet" } } }
+}
+
+# 6) Latest cases
+GET <CASE_INDEX>/_search
+{
+  "sort": [{ "created_at": "desc" }]
+}
+
+# 7) Re-run one alert (e.g. after a failure): remove its marker,
+#    the next workflow run picks it up again
 POST alert-index/_update/<ALERT_DOC_ID>
 {
   "script": "ctx._source.remove('rca_automation')"
 }
 
-# 4) Check results
-GET <CASE_INDEX>/_search
+# 8) Re-run ALL failed alerts
+POST alert-index/_update_by_query
 {
-  "sort": [{ "created_at": "desc" }]
+  "query": { "term": { "rca_automation.status": "failed" } },
+  "script": "ctx._source.remove('rca_automation')"
 }

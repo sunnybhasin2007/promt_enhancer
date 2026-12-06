@@ -2,54 +2,82 @@
 # Kibana Workflow: Automated RCA + Health Check for new alerts
 # Target: Kibana 9.4.2 (on-prem) - Workflows + Agent Builder
 #
-# Flow (per new alert document in the alert index):
-#   1. Pick up alert docs not yet processed
-#   2. Mark the alert as "in_progress" (prevents double processing)
+# Flow (per new document in alert-index):
+#   1. Pick up alert docs that have not been processed yet
+#   2. Mark the alert "in_progress" (prevents double processing)
 #   3. Call Agent Builder tool "agent finder" with the application code
 #      -> returns the indices where that app's logs / traces / metrics live
-#   4. Call the Agent Builder agent (LLM connector: "stock API") with
-#      alert summary + app code + indices + your context/format
-#      -> the agent runs the RCA + health check investigation itself
+#   4. Run your Agent Builder agent (LLM connector "stock API") with the
+#      alert summary, app code, indices, your context and output format
+#      -> the agent performs the RCA + health check investigation
 #   5. Store the result as a case document in a separate index
-#   6. Mark the alert as "processed" (or "failed")
+#   6. Mark the alert "processed"
+#   If any step of an alert fails: the alert is marked "failed" and the
+#   workflow continues with the next alert.
 #
-# Every value marked  >>> FILL <<<  must be replaced by you.
+# Everything you must fill is marked   >>> FILL <<<
+# All values to change are in "consts" except the two text blocks in
+# step "run_rca_agent" (context + output format) and the agent/connector
+# IDs on that step.
 # =====================================================================
 
 version: "1"
 name: alert-rca-automation
-description: Automatically runs root cause + health check investigation for every new alert and stores it as a case.
+description: Automatically runs root cause + health check investigation for every new alert in alert-index and stores the result as a case.
 enabled: true
 tags: ["rca", "alerts", "agent-builder"]
 
+settings:
+  # Only one run at a time. If a run is still busy (agent investigations can
+  # take minutes), the next scheduled run is skipped instead of overlapping.
+  concurrency:
+    max: 1
+    strategy: drop
+
 triggers:
-  # Workflows has no "document indexed" trigger, so this polls the alert index.
-  # Each run handles all alerts not yet processed. Lower = faster pickup.
+  # Workflows (9.4.2) has no "document indexed" trigger, so this polls alert-index.
+  # Minimum allowed interval is 1m.
   - type: scheduled
     with:
       every: "2m"
-  # Lets you run it by hand from the Workflows UI for testing.
+  # Lets you run it on demand from the Workflows UI (use this for the first test).
   - type: manual
 
 consts:
-  alert_index: "alert-index"                  # your alert index name (change when needed)
-  case_index: ">>> FILL: output/case index name <<<"
-  index_finder_tool_id: "agent finder"        # Agent Builder tool ID (as shown in Agent Builder > Tools)
-  rca_agent_id: ">>> FILL: Agent Builder agent ID you use in the chat today <<<"
-  llm_connector_id: ">>> FILL: connector ID of 'stock API' (Stack Management > Connectors) <<<"
-  batch_size: 10
+  # --- indices ---
+  alert_index: "alert-index"
+  case_index: ">>> FILL: case/output index name, e.g. alert-rca-cases <<<"
+
+  # --- field names inside alert-index documents ---
+  alert_summary_field: ">>> FILL: field holding the alert summary <<<"
+  application_code_field: ">>> FILL: field holding the application code <<<"
+  timestamp_field: ">>> FILL: alert timestamp field, e.g. @timestamp <<<"
+
+  # --- Agent Builder tool that finds the app's indices ---
+  # Use the tool ID shown in Agent Builder > Tools (IDs are lowercase, no spaces,
+  # e.g. agent-finder or agent_finder).
+  index_finder_tool_id: ">>> FILL: tool ID of 'agent finder' <<<"
+
+  # --- case number = case_prefix + alert document _id ---
+  case_prefix: "CASE-"
 
 steps:
   # ---------------------------------------------------------------
-  # 1. Find new, unprocessed alerts
+  # 1. Find new, unprocessed alerts (oldest first, 10 per run)
   # ---------------------------------------------------------------
   - name: get_new_alerts
     type: elasticsearch.search
     with:
       index: "{{ consts.alert_index }}"
-      size: "{{ consts.batch_size }}"
+      size: 10
       sort:
-        - ">>> FILL: alert timestamp field <<<": { order: "asc" }
+        - "{{ consts.timestamp_field }}"
+      # Return the three alert fields in "fields" (works for flat AND nested field names,
+      # e.g. "app_code" or "labels.app_code"). Values come back as arrays -> [0] below.
+      fields:
+        - field: "{{ consts.alert_summary_field }}"
+        - field: "{{ consts.application_code_field }}"
+        - field: "{{ consts.timestamp_field }}"
       query:
         bool:
           must_not:
@@ -62,9 +90,23 @@ steps:
   - name: process_each_alert
     type: foreach
     foreach: "{{ steps.get_new_alerts.output.hits.hits }}"
+    # If anything fails for one alert: mark it "failed" and continue with the next one.
+    iteration-on-failure:
+      continue: true
+      fallback:
+        - name: mark_failed
+          type: elasticsearch.update
+          with:
+            index: "{{ foreach.item._index }}"
+            id: "{{ foreach.item._id }}"
+            doc:
+              rca_automation:
+                status: "failed"
+                failed_at: "${{ execution.startedAt }}"
+                workflow_execution_id: "{{ execution.id }}"
     steps:
 
-      # 2. Claim the alert so the next scheduled run does not pick it up again
+      # 2. Claim the alert so a later run does not pick it up again
       - name: mark_in_progress
         type: elasticsearch.update
         with:
@@ -73,55 +115,51 @@ steps:
           doc:
             rca_automation:
               status: "in_progress"
-              started_at: "{{ execution.startedAt }}"
+              started_at: "${{ execution.startedAt }}"
+              workflow_execution_id: "{{ execution.id }}"
 
-      # 3. Call the "agent finder" tool to get the app's indices
+      # 3. Call the "agent finder" tool to get the app's log/trace/metric indices
+      #    (Agent Builder API: POST /api/agent_builder/tools/_execute)
       - name: find_app_indices
         type: kibana.request
         with:
           method: POST
           path: /api/agent_builder/tools/_execute
-          headers:
-            kbn-xsrf: "true"
           body:
             tool_id: "{{ consts.index_finder_tool_id }}"
             tool_params:
-              # >>> FILL: the input parameter name of the "agent finder" tool <<<
-              application_code: "{{ foreach.item._source.FILL_application_code_field }}"
+              # >>> FILL: rename the key below to the input parameter name of the "agent finder" tool <<<
+              application_code: "${{ foreach.item.fields[consts.application_code_field][0] }}"
         on-failure:
           retry:
             max-attempts: 2
             delay: "10s"
 
-      # 4. Run the RCA + health check through your existing agent
+      # 4. Run the RCA + health check with your agent (same as the agent chat today)
       - name: run_rca_agent
-        type: kibana.request
+        type: ai.agent
+        agent-id: ">>> FILL: ID of the Agent Builder agent you use in the agent chat <<<"
+        connector-id: ">>> FILL: connector ID of 'stock API' (Stack Management > Connectors) <<<"
+        create-conversation: true
         with:
-          method: POST
-          path: /api/agent_builder/converse
-          headers:
-            kbn-xsrf: "true"
-          body:
-            agent_id: "{{ consts.rca_agent_id }}"
-            connector_id: "{{ consts.llm_connector_id }}"
-            input: |
-              An alert has been generated. Perform a root cause investigation and a health check investigation.
+          message: |
+            An alert has been generated. Perform a root cause investigation and a health check investigation.
 
-              ## Alert
-              Alert ID: {{ foreach.item._id }}
-              Alert summary: {{ foreach.item._source.FILL_alert_summary_field }}
-              Application code: {{ foreach.item._source.FILL_application_code_field }}
-              Alert time: {{ foreach.item._source.FILL_timestamp_field }}
+            ## Alert
+            Alert ID: {{ foreach.item._id }}
+            Alert summary: {{ foreach.item.fields[consts.alert_summary_field][0] }}
+            Application code: {{ foreach.item.fields[consts.application_code_field][0] }}
+            Alert time: {{ foreach.item.fields[consts.timestamp_field][0] }}
 
-              ## Where this application's logs / traces / metrics are stored
-              (result of the "agent finder" tool)
-              {{ steps.find_app_indices.output | json }}
+            ## Where this application's logs / traces / metrics are stored
+            (result of the "agent finder" tool)
+            {{ steps.find_app_indices.output.results | json }}
 
-              ## Context
-              >>> FILL: paste your investigation context here <<<
+            ## Context
+            >>> FILL: paste your investigation context here <<<
 
-              ## Required output format
-              >>> FILL: paste your RCA + health check output format here <<<
+            ## Required output format
+            >>> FILL: paste your RCA + health check output format here <<<
         on-failure:
           retry:
             max-attempts: 2
@@ -132,22 +170,21 @@ steps:
         type: elasticsearch.index
         with:
           index: "{{ consts.case_index }}"
-          # >>> FILL: how the case number is built. Default below = CASE-<alert doc id> (unique per alert) <<<
-          id: "CASE-{{ foreach.item._id }}"
+          id: "{{ consts.case_prefix }}{{ foreach.item._id }}"
           document:
-            case_number: "CASE-{{ foreach.item._id }}"
-            created_at: "{{ execution.startedAt }}"
+            case_number: "{{ consts.case_prefix }}{{ foreach.item._id }}"
+            created_at: "${{ execution.startedAt }}"
             workflow_execution_id: "{{ execution.id }}"
             alert:
               id: "{{ foreach.item._id }}"
               index: "{{ foreach.item._index }}"
-              summary: "{{ foreach.item._source.FILL_alert_summary_field }}"
-              application_code: "{{ foreach.item._source.FILL_application_code_field }}"
-              timestamp: "{{ foreach.item._source.FILL_timestamp_field }}"
-            app_indices: "{{ steps.find_app_indices.output | json }}"
-            rca_report: "{{ steps.run_rca_agent.output.response.message }}"
-            agent_conversation_id: "{{ steps.run_rca_agent.output.conversation_id }}"
-            # >>> FILL: any additional output fields you want stored <<<
+              summary: "${{ foreach.item.fields[consts.alert_summary_field][0] }}"
+              application_code: "${{ foreach.item.fields[consts.application_code_field][0] }}"
+              timestamp: "${{ foreach.item.fields[consts.timestamp_field][0] }}"
+            app_indices: "{{ steps.find_app_indices.output.results | json }}"
+            rca_report: "${{ steps.run_rca_agent.output.message }}"
+            agent_conversation_id: "${{ steps.run_rca_agent.output.conversation_id }}"
+            # >>> FILL: add any additional output fields you want stored <<<
 
       # 6. Mark the alert as done
       - name: mark_processed
@@ -158,4 +195,4 @@ steps:
           doc:
             rca_automation:
               status: "processed"
-              case_number: "CASE-{{ foreach.item._id }}"
+              case_number: "{{ consts.case_prefix }}{{ foreach.item._id }}"
