@@ -32,7 +32,7 @@ triggers:
   - type: manual
 
 consts:
-  alert_index: "alert index"                  # your alert index name (change when needed)
+  alert_index: "alert-index"                  # your alert index name (change when needed)
   case_index: ">>> FILL: output/case index name <<<"
   index_finder_tool_id: "agent finder"        # Agent Builder tool ID (as shown in Agent Builder > Tools)
   rca_agent_id: ">>> FILL: Agent Builder agent ID you use in the chat today <<<"

@@ -28,7 +28,7 @@ PUT <CASE_INDEX>
 
 # 2) Allow the workflow to mark alerts as processed in the alert index
 #    (adds a small object; does not touch your existing fields)
-PUT alert index/_mapping
+PUT alert-index/_mapping
 {
   "properties": {
     "rca_automation": {
@@ -42,7 +42,7 @@ PUT alert index/_mapping
 }
 
 # 3) (Optional) Re-run an alert: remove its marker and the next run picks it up again
-POST alert index/_update/<ALERT_DOC_ID>
+POST alert-index/_update/<ALERT_DOC_ID>
 {
   "script": "ctx._source.remove('rca_automation')"
 }
